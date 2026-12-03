@@ -129,7 +129,7 @@ function eVacio(obras){
 // 3) Los partes no se borran fisicamente: se marcan deleted:true (papelera, recuperable).
 // 4) Sin cobertura, los partes quedan en una bandeja de salida del movil y se reenvian solos.
 // Cambiar este valor en cada version nueva: los moviles con la version anterior veran "Hay una version nueva"
-const APP_VERSION="2026.10.08-1";
+const APP_VERSION="2026.12.03-1";
 const pk=id=>String(id).replace(/[.#$\/\[\]]/g,"_");
 const arrOf=x=>Array.isArray(x)?x.filter(v=>v!=null):(x&&typeof x==="object"?Object.values(x).filter(v=>v!=null):[]);
 const entriesOf=raw=>raw==null?[]:Array.isArray(raw)?raw.map((v,i)=>[String(i),v]):(typeof raw==="object"?Object.entries(raw):[]);
@@ -171,6 +171,96 @@ function renombrarEnParte(p,a,b){
   }
   return ch?q:p;
 }
+// Horas ordinarias/extra por trabajador y DIA: como maximo 8 h ordinarias al dia aunque esten
+// repartidas en varios partes (p. ej. parte propio por la manana y parte del encargado por la tarde).
+// Solo se recalcula cuando el trabajador tiene horas en VARIOS partes ese dia y los horarios NO se
+// solapan (jornada partida). Los dias con un solo parte quedan exactamente igual, y los dias con
+// horarios solapados (el mismo trabajo apuntado dos veces) tampoco se tocan, para no convertirlos en
+// horas extra que no existen. Las primeras 8 h del dia (por hora de entrada) son ordinarias y el resto
+// extra. Las horas festivas y nocturnas no cambian. Es solo para mostrar y sumar: en la base de datos
+// cada parte se sigue guardando con sus propias horas. Las lineas recalculadas llevan _rd con sus
+// valores originales, y quitarReparto los restaura antes de guardar.
+const huellaHoras=es=>arrOf(es).map(e=>(e&&typeof e==="object")?[e.horaEntrada,e.horaSalida,e.totalHoras].join("~"):"").join("|");
+function repartirHorasDia(lista){
+  const mins=h=>{const m=/^(\d{1,2}):(\d{2})/.exec(h||"");return m?Number(m[1])*60+Number(m[2]):null;};
+  const r2=x=>Math.round(x*100)/100;
+  const dias=new Map();
+  (lista||[]).forEach((p,pi)=>{
+    if(!p||typeof p!=="object"||!p.date)return;
+    const meter=(w,qi,es)=>{
+      if(!w)return;
+      const k=w+"|"+p.date;
+      if(!dias.has(k))dias.set(k,[]);
+      const lh=huellaHoras(es);
+      arrOf(es).forEach((e,ei)=>{if(e&&typeof e==="object")dias.get(k).push({pi,qi,ei,e,lh});});
+    };
+    meter(p.worker,-1,p.entries);
+    arrOf(p.participantes).forEach((par,qi)=>{if(par&&typeof par==="object")meter(par.worker,qi,par.entries);});
+  });
+  const cambios=new Map();
+  dias.forEach(items=>{
+    if(new Set(items.map(x=>x.pi)).size<2)return;            // un solo parte ese dia: no se toca
+    const tramos=[];
+    for(const x of items){const a=mins(x.e.horaEntrada),b=mins(x.e.horaSalida);if(a==null||b==null)continue;tramos.push([a,b>a?b:b+1440]);}
+    tramos.sort((u,v)=>u[0]-v[0]);
+    let fin=-1;
+    for(const [a,b] of tramos){if(a<fin)return;fin=Math.max(fin,b);}   // horarios solapados: no se toca
+    const orden=[...items].sort((x,y)=>{const a=mins(x.e.horaEntrada),b=mins(y.e.horaEntrada);return(a==null?99999:a)-(b==null?99999:b);});
+    let quedan=8;
+    for(const x of orden){
+      const o0=Number(x.e.horasOrdinarias)||0,x0=Number(x.e.horasExtra)||0,bolsa=o0+x0;
+      const o=Math.min(bolsa,quedan);quedan=Math.max(quedan-o,0);
+      const ord=r2(o),ext=r2(bolsa-o);
+      if(ord===o0&&ext===x0)continue;
+      if(!cambios.has(x.pi))cambios.set(x.pi,new Map());
+      cambios.get(x.pi).set(x.qi+":"+x.ei,{...x.e,horasOrdinarias:ord,horasExtra:ext,_rd:{o:x.e.horasOrdinarias,x:x.e.horasExtra,od:ord,xd:ext,he:x.e.horaEntrada,hs:x.e.horaSalida,t:x.e.totalHoras,l:x.lh}});
+    }
+  });
+  if(!cambios.size)return lista;
+  return lista.map((p,pi)=>{
+    const c=cambios.get(pi);if(!c)return p;
+    const claves=[...c.keys()];
+    const q={...p};
+    if(claves.some(k=>k.startsWith("-1:")))q.entries=arrOf(p.entries).map((e,ei)=>c.get("-1:"+ei)||e);
+    if(claves.some(k=>!k.startsWith("-1:")))q.participantes=arrOf(p.participantes).map((par,qi)=>{
+      if(!par||typeof par!=="object"||!claves.some(k=>k.startsWith(qi+":")))return par;
+      return{...par,entries:arrOf(par.entries).map((e,ei)=>c.get(qi+":"+ei)||e)};
+    });
+    return q;
+  });
+}
+// Antes de guardar: las lineas que se ven con horas repartidas por dia (marcadas con _rd) recuperan
+// las horas propias de su parte, salvo que al editar se hayan cambiado horas de ese trabajador en el
+// parte (entonces valen las recalculadas al editar, como siempre). Asi en la base de
+// datos nunca queda el reparto por dia, que depende de los demas partes de ese dia.
+function quitarReparto(p){
+  try{
+    if(!p||typeof p!=="object")return p;
+    const limpiar=es=>{
+      if(!Array.isArray(es)||!es.some(e=>e&&typeof e==="object"&&("_rd" in e)))return es;
+      const hl=huellaHoras(es);
+      return es.map(e=>{
+        if(!e||typeof e!=="object"||!("_rd" in e))return e;
+        const{_rd,...r}=e;
+        if(_rd&&typeof _rd==="object"&&_rd.l===hl&&r.horasOrdinarias===_rd.od&&r.horasExtra===_rd.xd&&r.horaEntrada===_rd.he&&r.horaSalida===_rd.hs&&r.totalHoras===_rd.t){
+          if(_rd.o===undefined)delete r.horasOrdinarias;else r.horasOrdinarias=_rd.o;
+          if(_rd.x===undefined)delete r.horasExtra;else r.horasExtra=_rd.x;
+        }
+        return r;
+      });
+    };
+    let q=p;
+    const en=limpiar(p.entries);
+    if(en!==p.entries)q={...q,entries:en};
+    if(Array.isArray(p.participantes)){
+      const np=p.participantes.map(par=>{if(!par||typeof par!=="object")return par;const pe=limpiar(par.entries);return pe===par.entries?par:{...par,entries:pe};});
+      if(np.some((x,i)=>x!==p.participantes[i]))q={...q,participantes:np};
+    }
+    return q;
+  }catch(e){return p;}
+}
+// Lo que se ve en pantalla (tarjetas, resumen, Excel, PDF): horas repartidas por dia
+const vistaPartes=lista=>{try{return repartirHorasDia(lista);}catch(e){console.warn("Reparto de horas por dia no aplicado:",e&&e.message);return lista;}};
 const relevantes=(lista,s)=>!s?[]:s.role==="manager"?lista:lista.filter(p=>p.worker===s.username||p.creadorCapataz===s.username||p.creadoPorCapataz===s.username||arrOf(p.participantes).some(x=>x&&x.worker===s.username));
 async function fbReq(method,path,body){
   const ctl=(typeof AbortController!=="undefined")?new AbortController():null;
@@ -239,7 +329,7 @@ function App(){
   const S=R.current;
   const actPend=()=>setPend(Object.keys(OUTBOX).length);
   const quien=()=>(S.sess&&S.sess.username)||"";
-  const ponPartes=(vivos,elim)=>{S.partes=vivos;setPR(vivos);if(elim){S.eliminados=elim;setEL(elim);}ls.s("partes_cache_v2",[...S.partes,...S.eliminados]);};
+  const ponPartes=(vivos,elim)=>{S.partes=vivos;setPR(vistaPartes(vivos));if(elim){S.eliminados=elim;setEL(elim);}ls.s("partes_cache_v2",[...S.partes,...S.eliminados]);};
   const ponUsers=v=>{S.users=v;setUR(v);ls.s("users",v);};
   const ponObras=v=>{S.obras=v;setOR(v);ls.s("obras",v);};
   const ponVehs=v=>{S.vehiculos=v;setVR(v);ls.s("vehiculos",v);};
@@ -328,6 +418,7 @@ function App(){
     const cambiados=[];
     (v||[]).forEach(x=>{
       if(!x||typeof x!=="object"||x.id==null)return;
+      x=quitarReparto(x); // lo que llega de pantalla puede traer horas repartidas por dia: se guarda lo propio del parte
       const old=prev.get(String(x.id));
       if(old&&mismoItem(old,x))return;
       cambiados.push({...x,updatedAt:now,updatedBy:by});
@@ -847,10 +938,18 @@ function NuevoParte({sess,obras,partes,sP,vehiculos,users,esCapataz}){
   const [paraWorker,setParaWorker]=useState("propio"); // "propio" o username
   const workerEfectivo=esCapataz&&paraWorker!=="propio"?paraWorker:sess.username;
   const [date,setDate]=useState(hoy);
-  const [ents,setEnts]=useState([eVacio(obras)]);
+  // Cada linea de trabajo lleva una clave interna (_k) para saber en que obras va cada acompanante
+  const nuevaLinea=()=>({...eVacio(obras),_k:Math.random().toString(36).slice(2,10)});
+  const [ents,setEnts]=useState(()=>[nuevaLinea()]);
   const primeraObra=ao[0];
   const [vehiculos2,setVehiculos2]=useState([]);
-  const [participantes2,setParticipantes2]=useState([]); // workers added at creation time
+  const [participantes2,setParticipantes2]=useState([]); // acompanantes: {worker, fuera:[claves de obras en las que NO va]}
+  const lineasDe=par=>ents.filter(e=>!(par.fuera||[]).includes(e._k));
+  const alternarObra=(worker,k)=>setParticipantes2(participantes2.map(par=>{
+    if(par.worker!==worker)return par;
+    const fuera=par.fuera||[];
+    return{...par,fuera:fuera.includes(k)?fuera.filter(x=>x!==k):[...fuera,k]};
+  }));
   const [ok,setOk]=useState("");const [saving,setSaving]=useState(false);const [err,setErr]=useState("");
   const esFestivo=FESTIVOS.has(date)||(date&&new Date(date+"T12:00:00").getDay()===0);
   const upd=(i,f,v)=>{
@@ -873,15 +972,26 @@ function NuevoParte({sess,obras,partes,sP,vehiculos,users,esCapataz}){
       if(!e.horaEntrada||!e.horaSalida){setErr("Introduce hora entrada y salida");return;}
       if(e.totalHoras<=0){setErr("Hora salida debe ser posterior a entrada");return;}
     }
+    for(const par of participantes2){
+      if(par.worker===workerEfectivo)continue;
+      if(!lineasDe(par).length){const w=(users||[]).find(u=>u.username===par.worker);setErr("Marca al menos una obra para "+(w?w.name:par.worker));return;}
+    }
     setSaving(true);setErr("");
     const esFestivoDate=FESTIVOS.has(date)||(date&&new Date(date+"T12:00:00").getDay()===0);
-    const entriesFinal=ents.map(e=>esFestivoDate?{...e,horasFestivo:e.totalHoras||0,horasOrdinarias:0,horasExtra:0}:e);
-    const nuevoParte={date,worker:workerEfectivo,entries:entriesFinal,vehiculos:vehiculos2,participantes:participantes2,id:Date.now()+Math.random(),esFestivo:esFestivoDate,creadoPorCapataz:esCapataz&&paraWorker!=="propio"?sess.username:undefined};
+    const limpia=({_k,...e})=>e;
+    const aFestivo=e=>({...e,horasFestivo:e.totalHoras||0,horasOrdinarias:0,horasExtra:0});
+    const entriesFinal=ents.map(limpia).map(e=>esFestivoDate?aFestivo(e):e);
+    // Cada acompanante: solo sus obras, con los horarios definitivos del parte
+    const participantesFinal=participantes2.filter(par=>par.worker&&par.worker!==workerEfectivo).map(par=>{
+      const suyas=lineasDe(par).map(limpia);
+      return{worker:par.worker,entries:esFestivoDate?suyas.map(aFestivo):recalc(suyas)};
+    });
+    const nuevoParte={date,worker:workerEfectivo,entries:entriesFinal,vehiculos:vehiculos2,participantes:participantesFinal,id:Date.now()+Math.random(),esFestivo:esFestivoDate,creadoPorCapataz:esCapataz&&paraWorker!=="propio"?sess.username:undefined};
     const ok2=await sP([...(partes||[]),nuevoParte]);
     setSaving(false);
     // Tanto si se ha enviado como si queda pendiente, el parte ya esta guardado: se limpia el
     // formulario para que nadie lo repita (repetirlo creaba partes duplicados).
-    setEnts([eVacio(obras)]);setVehiculos2([]);setParticipantes2([]);setParaWorker("propio");
+    setEnts([nuevaLinea()]);setVehiculos2([]);setParticipantes2([]);setParaWorker("propio");
     if(ok2){setOk("guardado");setTimeout(()=>setOk(""),4000);}
     else{setOk("pendiente");setTimeout(()=>setOk(""),12000);}
   };
@@ -906,7 +1016,7 @@ function NuevoParte({sess,obras,partes,sP,vehiculos,users,esCapataz}){
       </div>`}
       <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
         <span style=${{fontSize:14,fontWeight:700,color:"#374151"}}>Lineas de trabajo</span>
-        <button class="bs" onClick=${()=>setEnts([eVacio(obras),...ents])}>+ Obra</button>
+        <button class="bs" onClick=${()=>setEnts([nuevaLinea(),...ents])}>+ Obra</button>
       </div>
       ${ents.map((en,i)=>html2`<div key=${i} class="ec">
         <div style=${{display:"flex",justifyContent:"space-between",marginBottom:12}}>
@@ -973,16 +1083,27 @@ function NuevoParte({sess,obras,partes,sP,vehiculos,users,esCapataz}){
           ${av.filter(v=>!vehiculos2.find(vv=>vv.matricula===v.matricula)).map(v=>html2`<option key=${v.matricula} value=${v.matricula}>${v.matricula}${v.descripcion?" - "+v.descripcion:""}</option>`)}
         </select>
       </div>
-      ${esCapataz&&paraWorker==="propio"&&html2`<div style=${{marginTop:8,marginBottom:4}}>
+      ${esCapataz&&html2`<div style=${{marginTop:8,marginBottom:4}}>
         <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
           <label class="lb" style=${{marginBottom:0}}>Trabajadores en este parte</label>
         </div>
-        ${participantes2.length>0&&html2`<div style=${{marginBottom:8}}>
-          ${participantes2.map((par,i)=>{
+        ${participantes2.some(par=>par.worker!==workerEfectivo)&&html2`<div style=${{marginBottom:8}}>
+          ${participantes2.filter(par=>par.worker!==workerEfectivo).map(par=>{
             const w=(users||[]).find(u=>u.username===par.worker);
-            return html2`<div key=${i} style=${{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 10px",background:"#f0fdf4",borderRadius:8,marginBottom:4}}>
-              <span style=${{fontSize:13,fontWeight:600,color:"#15803d"}}>${w?w.name:par.worker}</span>
-              <button class="bd" style=${{padding:"3px 10px",fontSize:11}} onClick=${()=>setParticipantes2(participantes2.filter((_,j)=>j!==i))}>Quitar</button>
+            return html2`<div key=${par.worker} style=${{padding:"6px 10px",background:"#f0fdf4",borderRadius:8,marginBottom:4}}>
+              <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <span style=${{fontSize:13,fontWeight:600,color:"#15803d"}}>${w?w.name:par.worker}</span>
+                <button class="bd" style=${{padding:"3px 10px",fontSize:11}} onClick=${()=>setParticipantes2(participantes2.filter(x=>x.worker!==par.worker))}>Quitar</button>
+              </div>
+              ${ents.length>1&&html2`<div style=${{display:"flex",flexWrap:"wrap",gap:6,marginTop:6}}>
+                ${ents.map((en,i)=>{
+                  const va=!(par.fuera||[]).includes(en._k);
+                  return html2`<button key=${en._k} type="button" onClick=${()=>alternarObra(par.worker,en._k)}
+                    style=${{border:"1.5px solid "+(va?"#16a34a":"#cbd5e1"),background:va?"#dcfce7":"#f8fafc",color:va?"#15803d":"#94a3b8",borderRadius:7,padding:"4px 9px",fontSize:12,fontWeight:700,cursor:"pointer",textDecoration:va?"none":"line-through"}}>
+                    ${va?"✓ ":""}Obra ${i+1}${en.obra?" · "+en.obra:""}${en.horaEntrada&&en.horaSalida?" "+en.horaEntrada+"-"+en.horaSalida:""}
+                  </button>`;
+                })}
+              </div>`}
             </div>`;
           })}
         </div>`}
@@ -991,14 +1112,14 @@ function NuevoParte({sess,obras,partes,sP,vehiculos,users,esCapataz}){
           if(!sel)return;
           const w=(users||[]).find(u=>u.username===sel);
           if(w&&!participantes2.find(p=>p.worker===sel)){
-            setParticipantes2([...participantes2,{worker:sel,entries:ents.map(en=>({...en}))}]);
+            setParticipantes2([...participantes2,{worker:sel,fuera:[]}]);
           }
           e.target.value="";
         }}>
           <option value="">+ Anadir trabajador...</option>
-          ${(users||[]).filter(u=>(u.role==="worker"||u.role==="capataz")&&u.username!==sess.username&&!participantes2.find(p=>p.worker===u.username)).map(u=>html2`<option key=${u.username} value=${u.username}>${u.name}</option>`)}
+          ${(users||[]).filter(u=>(u.role==="worker"||u.role==="capataz")&&u.username!==sess.username&&u.username!==workerEfectivo&&!participantes2.find(p=>p.worker===u.username)).map(u=>html2`<option key=${u.username} value=${u.username}>${u.name}</option>`)}
         </select>
-        ${participantes2.length>0&&html2`<p style=${{fontSize:11,color:"#6b7280",marginTop:4}}>Los trabajadores añadidos compartiran las mismas entradas y horarios del parte.</p>`}
+        ${participantes2.some(par=>par.worker!==workerEfectivo)&&html2`<p style=${{fontSize:11,color:"#6b7280",marginTop:4}}>${ents.length>1?"Toca una obra para quitar o poner a ese trabajador en ella. Cada trabajador lleva el horario de las obras marcadas.":"Los trabajadores añadidos comparten el horario del parte."}</p>`}
       </div>`}
       ${err&&html2`<p class="er">${err}</p>`}
       ${saving&&html2`<p style=${{color:"#0369a1",fontSize:13,background:"#e0f2fe",padding:"9px 13px",borderRadius:8,marginTop:8,display:"flex",alignItems:"center",gap:8}}>
@@ -1059,7 +1180,7 @@ function ModalEditParte({parte,obras,onClose,onSave,vehiculos}){
       <div class="fg"><label class="lb">Fecha</label><input class="fi" type="date" value=${date} onInput=${e=>setDate(e.target.value)} style=${{maxWidth:200}}/></div>
       <div style=${{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
         <span style=${{fontSize:14,fontWeight:700,color:"#374151"}}>Lineas de trabajo</span>
-        <button class="bs" onClick=${()=>setEnts([...ents,{...ents[0],horaEntrada:"",horaSalida:"",totalHoras:0,horasOrdinarias:0,horasExtra:0,horasNocturnas:0}])}>+ Obra</button>
+        <button class="bs" onClick=${()=>setEnts([...ents,{...ents[0],_rd:undefined,horaEntrada:"",horaSalida:"",totalHoras:0,horasOrdinarias:0,horasExtra:0,horasNocturnas:0}])}>+ Obra</button>
       </div>
       ${ents.map((en,i)=>html2`<div key=${i} class="ec">
         <div style=${{display:"flex",justifyContent:"space-between",marginBottom:12}}>
@@ -1976,7 +2097,7 @@ function ResumenMensual({sess,partes}){
   const medias=allEntries.filter(e=>e.mediaDieta).length;
   const canastos=allEntries.filter(e=>e.canasto).length;
   const guardias=allEntries.filter(e=>e.guardia).length;
-  const totalDias=misPartes.length;
+  const totalDias=new Set(misPartes.map(p=>p.date)).size; // dias distintos: manana y tarde el mismo dia cuentan uno
 
   // Daily breakdown
   const diasMap={};
@@ -1990,7 +2111,8 @@ function ResumenMensual({sess,partes}){
     const md=ents.some(e=>e.mediaDieta);
     const c=ents.some(e=>e.canasto);
     const g=ents.some(e=>e.guardia);
-    diasMap[p.date]={hO,hE,hN,k,d,md,c,g,obras:[...new Set(ents.map(e=>e.obra))]};
+    const a=diasMap[p.date]; // varios partes el mismo dia: se suman en una sola fila
+    diasMap[p.date]=a?{hO:a.hO+hO,hE:a.hE+hE,hN:a.hN+hN,k:a.k+k,d:a.d||d,md:a.md||md,c:a.c||c,g:a.g||g,obras:[...new Set([...a.obras,...ents.map(e=>e.obra)])]}:{hO,hE,hN,k,d,md,c,g,obras:[...new Set(ents.map(e=>e.obra))]};
   });
   const diasOrdenados=Object.entries(diasMap).sort((a,b)=>a[0].localeCompare(b[0]));
 
@@ -2424,8 +2546,10 @@ function ModalAnadirTrabajador({parte,users,obras,onClose,onSave}){
 
   const confirmar=()=>{
     if(!sel){setErr("Selecciona un trabajador");return;}
-    const selEnts=ents.filter(e=>e.incluir).map(({incluir,...e})=>e);
-    if(!selEnts.length){setErr("Selecciona al menos una obra");return;}
+    const elegidas=ents.filter(e=>e.incluir).map(({incluir,_rd,...e})=>e);
+    if(!elegidas.length){setErr("Selecciona al menos una obra");return;}
+    const festivo=parte.esFestivo||elegidas.some(e=>(Number(e.horasFestivo)||0)>0);
+    const selEnts=festivo?elegidas:recalc(elegidas);
     const nuevosParticipantes=[...participantes,{worker:sel,entries:selEnts}];
     onSave({...parte,participantes:nuevosParticipantes});
     onClose();
